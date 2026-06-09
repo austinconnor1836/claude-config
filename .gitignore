@@ -1,0 +1,13 @@
+# Never track secrets or machine/session state
+.credentials.json
+*.token
+*.pem
+.env
+.env.*
+
+# Local install backups
+*.bak
+*.bak-*
+
+# OS noise
+.DS_Store
