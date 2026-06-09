@@ -14,6 +14,8 @@ Install whatever the skills you actually use need. Common ones:
 | an E2E runner (e.g. Playwright) | verify-ac, verify-spec | `npx playwright install` for browsers |
 | `ffmpeg` | verify-ac evidence (video → mp4, trim, crop) | evidence gallery is skipped without it |
 | `osascript` (macOS) | the Stop notification hook | macOS only — drop the hook on Linux |
+| `mpv` | the TTS voice-readback hooks | audio player for spoken clips; routes through virtual/remote audio devices (afplay/ffplay don't) |
+| `jq`, `curl` | the TTS hooks + several skills | transcript parsing + OpenAI API calls |
 
 The skills degrade gracefully when a tool is missing (they surface the error), but the
 feature won't work until it's installed.
@@ -23,6 +25,12 @@ feature won't work until it's installed.
 These live in your environment / keychain, not in version control:
 
 - **Model/API keys** (e.g. an OpenAI key for any TTS read-back hook).
+  - **TTS voice-readback** (`/tts`, the `speak-*.sh` hooks): put your OpenAI API key in
+    `~/.config/openai-tts-key` — a plain text file holding *only* the key,
+    `chmod 600 ~/.config/openai-tts-key`. The hooks read it directly and **no-op silently if
+    it's absent**, so installing the scripts is safe before the key is provisioned. The same
+    key powers both the `/v1/audio/speech` synthesis and the optional `gpt-4o-mini` block
+    condensation. Mute without removing the key via `/tts off` or `CLAUDE_TTS_DISABLE=1`.
 - **Issue-tracker / cloud auth** — log in with the relevant CLI (`gh auth login`, your
   cloud CLI, etc.) rather than storing tokens.
 - **Webhooks / chat integrations** — set as env vars the relevant skill reads.

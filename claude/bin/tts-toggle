@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Toggle Claude Code TTS readback on or off via a state file the hooks check.
+# State file: ~/.claude/tts-disabled (presence = disabled, absence = enabled).
+#
+# Also handles stop/replay/list against the rolling history written by
+# tts-record.sh under ~/.local/share/claude-tts/tts-history/.
+set -eu
+STATE_FILE="$HOME/.claude/tts-disabled"
+
+case "${1:-toggle}" in
+  on|enable|unmute)
+    rm -f "$STATE_FILE"
+    echo "TTS readback: ENABLED"
+    ;;
+  off|disable|mute)
+    touch "$STATE_FILE"
+    echo "TTS readback: DISABLED"
+    # Kill any in-progress speech so the mute is immediate.
+    killall mpv 2>/dev/null || true
+    ;;
+  toggle)
+    if [[ -f "$STATE_FILE" ]]; then
+      rm -f "$STATE_FILE"
+      echo "TTS readback: ENABLED"
+    else
+      touch "$STATE_FILE"
+      echo "TTS readback: DISABLED"
+      killall mpv 2>/dev/null || true
+    fi
+    ;;
+  status)
+    if [[ -f "$STATE_FILE" ]]; then
+      echo "TTS readback: DISABLED"
+    else
+      echo "TTS readback: ENABLED"
+    fi
+    ;;
+  stop|skip|kill)
+    # Stop ONLY the in-progress speech; do NOT change enabled state.
+    # Also kill any pending curl→OpenAI fetches so nothing queued plays after.
+    killall mpv 2>/dev/null && echo "stopped" || echo "(nothing playing)"
+    pkill -f 'curl.*api.openai.com/v1/audio/speech' 2>/dev/null || true
+    ;;
+  replay|again|repeat)
+    # Re-play the Nth most-recent cached clip (no OpenAI API call → no token cost).
+    # `replay` or `replay 1` = most recent; `replay 3` = third most recent.
+    HIST="$HOME/.local/share/claude-tts/tts-history"
+    N="${2:-1}"
+    if ! [[ "$N" =~ ^[0-9]+$ ]] || (( N < 1 )); then
+      echo "usage: tts-toggle replay [N]   (N=1 newest; default 1)" >&2
+      exit 2
+    fi
+    # Prefer the rolling history; fall back to the legacy single cache for N=1.
+    TARGET="$(ls -t "$HIST"/clip-*.mp3 2>/dev/null | sed -n "${N}p")"
+    if [[ -z "$TARGET" && "$N" == "1" ]]; then
+      TARGET="$HOME/.claude/tts-last.mp3"
+    fi
+    if [[ -z "$TARGET" || ! -s "$TARGET" ]]; then
+      total="$(ls -1 "$HIST"/clip-*.mp3 2>/dev/null | wc -l | tr -d ' ')"
+      echo "no clip at position $N (history holds ${total:-0}). Try: /tts list"
+      exit 0
+    fi
+    # Kill any in-progress speech so replay doesn't queue behind it.
+    killall mpv 2>/dev/null || true
+    nohup mpv --no-video --really-quiet --audio-channels=stereo "$TARGET" >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+    SIDE="${TARGET%.mp3}.txt"
+    if [[ -f "$SIDE" ]]; then
+      snippet="$(tr '\n' ' ' < "$SIDE" | cut -c1-70)"
+      echo "replaying #$N (cached, no API call): \"${snippet}…\""
+    else
+      echo "replaying #$N (cached, no API call)"
+    fi
+    ;;
+  list|history|ls)
+    # Show recent cached clips, newest first, with index + age + text snippet.
+    HIST="$HOME/.local/share/claude-tts/tts-history"
+    if [[ -z "$(ls -t "$HIST"/clip-*.mp3 2>/dev/null)" ]]; then
+      echo "(no TTS history yet)"
+      exit 0
+    fi
+    now="$(date +%s)"
+    echo "Recent readbacks (newest first) — replay with: /tts replay N"
+    i=0
+    while IFS= read -r clip; do
+      [[ -n "$clip" ]] || continue
+      i=$((i + 1))
+      mt="$(stat -f %m "$clip" 2>/dev/null || echo "$now")"
+      age=$(( now - mt )); unit="s"
+      if (( age >= 3600 )); then age=$(( age / 3600 )); unit="h"
+      elif (( age >= 60 )); then age=$(( age / 60 )); unit="m"; fi
+      side="${clip%.mp3}.txt"
+      if [[ -f "$side" ]]; then
+        snippet="$(tr '\n' ' ' < "$side" | cut -c1-72)"
+      else
+        snippet="(no text)"
+      fi
+      printf '%2d. (%s%s ago) %s\n' "$i" "$age" "$unit" "$snippet"
+    done < <(ls -t "$HIST"/clip-*.mp3 2>/dev/null)
+    ;;
+  *)
+    echo "Usage: tts-toggle [on|off|toggle|status|stop|replay [N]|list]" >&2
+    echo "  on/enable/unmute        — turn readback on" >&2
+    echo "  off/disable/mute        — turn readback OFF persistently + kill in-progress" >&2
+    echo "  toggle                  — flip current state (default)" >&2
+    echo "  status                  — show current state" >&2
+    echo "  stop/skip/kill          — kill current speech but keep readback enabled" >&2
+    echo "  replay/again/repeat [N] — re-play the Nth most-recent cached clip (N=1 newest; no API call)" >&2
+    echo "  list/history            — list recent cached clips with index + snippet" >&2
+    exit 2
+    ;;
+esac
