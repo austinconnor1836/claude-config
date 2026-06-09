@@ -115,7 +115,50 @@ test passing — is the point. The author watching their own evidence is how "is
 actually gets answered. Only explicit approval advances to upload/handoff. No autonomous "looks
 good to me, proceeding."
 
-## 10. Guardrails: verify, don't repair
+## 10a. The bug-fix variant: a Behavior Coverage Map instead of an AC Coverage Map
+
+Implemented by `claude/skills/verify-spec` (an ad-hoc spec not tied to a tracked AC item).
+Everything above still holds — same gallery, same outcome-not-action rule, same iteration gate
+— but the *unit* changes. An AC fragment becomes an **observable behavior the fix changes**.
+
+Derive those behaviors from **two sources**: the **bug report** (the symptom that must now be
+absent) and the **fix's diff** (every surface/path it touches). A shared handler that feeds two
+pages changes the behavior on *both* — so one fix is often several behaviors, and the easy one
+to film is rarely the only one. Build a **Behavior Coverage Map**: one row per *(affected
+surface, expected behavior)*, capturing both halves — the symptom now **absent** and the correct
+behavior now **present** — each dispositioned *Demonstrated* (real-UI clip showing the action →
+outcome contrast) or *Explained* (a cited unit test, for a pure backend guard you can't film). A
+surface with neither blocks readiness; silence is not coverage. Put the map at the top of the
+gallery, exactly as the AC Coverage Map sits atop the verify-ac gallery.
+
+One sharpening of §1/§2 for bug fixes: **the action under test goes through the real UI, on
+camera — never the API.** If the bug is "deleted item still shows," the *deletion* is a filmed UI
+click, then you observe the list; deleting via an API call proves the backend, not the
+user-visible fix, and leaves the clip showing nothing happen. The API may seed only the inert
+backdrop, in setup, off the recorded clip.
+
+## 10b. The gallery is an artifact: rebuild and serve it without re-running
+
+The gallery is a **self-contained HTML file with the mp4s embedded as base64** — which makes it
+a durable, portable artifact independent of the run that produced it. Two cheap capabilities
+fall out of that, each its own skill:
+
+- **Rebuild from surviving clips, no re-run** (`claude/skills/build-ac-evidence`). The runner
+  typically wipes its results dir at the start of *every* run, so a gallery left only there
+  vanishes on the next verify — but the per-test mp4s often survive elsewhere (a worktree's
+  `evidence/<id>/`). Reassembling the HTML from those clips is far cheaper than re-running the
+  whole spec just to regenerate a viewer. It loses the per-fragment prose (no AC context), so
+  card titles are humanized from filenames; for the rich narration, re-run the full verify.
+- **Serve it to another device** (`claude/skills/serve-evidence`). Because the HTML is
+  self-contained, a plain static file server fronted by a private mesh VPN (tailnet-only, never
+  a public funnel) lets you watch the evidence on a phone or second laptop — no app stack, no
+  asset resolution. Stage the galleries into a *stable* dir first (the results dir gets wiped),
+  then serve that. Real workspace data can appear in the recorded UI, so keep it tailnet-private.
+
+A pure *opener* (`claude/skills/ac-evidence`) rounds out the family: it only resolves and opens
+an existing gallery — no test, no ffmpeg, no regeneration — for re-watching between iterations.
+
+## 11. Guardrails: verify, don't repair
 
 The skill verifies; it never fixes. It only creates new spec files; it never modifies shared
 page objects, fixtures, config, or the code under test. It never fabricates a verdict (only
