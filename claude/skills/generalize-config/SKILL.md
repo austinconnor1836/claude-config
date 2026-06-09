@@ -45,7 +45,7 @@ reusable pattern is the only legitimate "skip," and you must justify it.
 ### 3. Rewrite — the HARD RULES
 - **No project tokens** in the output. Scrub names of the product, services, databases,
   trackers, repos, teammates. Run the leakage check (step 6) before finishing.
-- **Anonymize provenance.** "Sourced from story 10414…" → a one-line generic lesson with no
+- **Anonymize provenance.** "Sourced from story #1234…" → a one-line generic lesson with no
   IDs. Keep the *lesson*, lose the case number.
 - **Placeholder table at the top** for genuine project hooks (`<TEST_REPO>`, `<TRACKER>`,
   `<STATE_DIR>`, `<LOCAL_URL>`…). If the skill is fully generic, no table.
