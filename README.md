@@ -19,7 +19,19 @@ claude/          # mirrors ~/.claude — the files Claude Code actually loads
 methodology/     # design docs: the WHY behind the Tier-2 skills (verify-with-evidence,
                  #   codify-routing, grill, conventions-audit, the spec-driven workflow…)
 memory/          # the memory SYSTEM (format + index convention) as a template — no content
+githooks/        # pre-commit leakage guard (blocks any commit reintroducing project tokens)
 ```
+
+## Keeping it clean + growing it
+
+- **`claude/skills/generalize-config`** is the skill that *produces* this repo: point it at a
+  project-coupled Claude file and it extracts the principle, scrubs the specifics, and writes
+  the agnostic skill + methodology doc. Use it whenever new intelligence appears on a source
+  machine.
+- **`githooks/pre-commit`** is the backstop: every commit is scanned for unambiguous
+  project-specific tokens and blocked if any leak in. `install.sh` arms it
+  (`git config core.hooksPath githooks`). Extend its denylist via a `.config-denylist` file;
+  mark an intentional line with a trailing `# config-allow`.
 
 The split is deliberate: `claude/skills/<x>` is the runnable, parameterized implementation;
 `methodology/<x>.md` is the transferable principle it encodes. Read the doc to understand it,

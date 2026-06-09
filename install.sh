@@ -98,4 +98,14 @@ else
 fi
 
 say ""
+say "== git leakage guard =="
+if [ -d "$REPO_DIR/.git" ] && [ -d "$REPO_DIR/githooks" ]; then
+  run "git -C \"$REPO_DIR\" config core.hooksPath githooks"
+  run "chmod +x \"$REPO_DIR/githooks\"/* 2>/dev/null || true"
+  say "  pre-commit leakage guard armed (git config core.hooksPath githooks)."
+else
+  say "  skipped (not a git repo or no githooks/ dir)."
+fi
+
+say ""
 say "done. Restart Claude Code so it re-scans ~/.claude."

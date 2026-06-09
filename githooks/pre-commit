@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Leakage guard for claude-config.
+#
+# Blocks a commit if any STAGED file reintroduces a project-specific token — the
+# whole point of this repo is that nothing client/stack-specific leaks into the
+# portable config. Runs on every commit (wired via `git config core.hooksPath githooks`,
+# which install.sh sets up).
+#
+# Denylist design lesson: ban only UNAMBIGUOUS project tokens. Do NOT ban common
+# words that legitimately appear in generic docs — e.g. "locator" (a Playwright
+# selector), "cosmos" (the universe), "ado" (a substring of many words). Banning
+# those produces false positives that train people to bypass the guard with
+# --no-verify, which defeats it. Precise > broad.
+#
+# Extend per-clone with a `.config-denylist` file (one regex per line, # comments ok).
+# Allow a specific intentional line with a trailing `# config-allow` marker.
+
+set -uo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+# Unambiguous project tokens (case-insensitive ERE). Keep this tight.
+DENY=(
+  'lutz'
+  'dapr'
+  'skdw'
+  'locator[- ]cloud'
+  'cosmos ?db'
+  'azure ?devops'
+  '\bcosno-'              # cosmos account name prefix
+  'dev-locator'
+  # teammate names that appeared in provenance — add yours as you discover them
+  'ignacio|esteban|gabriel|naveed|reynaldo|grishchenko|mikhail'
+)
+
+# Per-clone extensions.
+if [ -f "$REPO_ROOT/.config-denylist" ]; then
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    DENY+=("$line")
+  done < "$REPO_ROOT/.config-denylist"
+fi
+
+PATTERN="$(IFS='|'; echo "${DENY[*]}")"
+
+staged="$(git diff --cached --name-only --diff-filter=ACM)"
+[ -z "$staged" ] && exit 0
+
+hits=0
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  # Skip the guard's own machinery — it legitimately contains the tokens it bans.
+  case "$f" in
+    githooks/*|.config-denylist) continue ;;
+  esac
+  # Only scan text files.
+  case "$(file -b --mime-type "$REPO_ROOT/$f" 2>/dev/null)" in
+    text/*|application/json|application/javascript|inode/x-empty) ;;
+    *) continue ;;
+  esac
+  # Grep staged content; drop lines explicitly allowed.
+  matches="$(grep -inE "$PATTERN" "$REPO_ROOT/$f" 2>/dev/null | grep -v 'config-allow' || true)"
+  if [ -n "$matches" ]; then
+    if [ "$hits" -eq 0 ]; then
+      echo "✗ commit blocked — project-specific tokens found in staged files:" >&2
+      echo "  (intentional? append '# config-allow' to the line, or extend .config-denylist)" >&2
+    fi
+    echo "" >&2
+    echo "  $f:" >&2
+    echo "$matches" | sed 's/^/    /' >&2
+    hits=$((hits+1))
+  fi
+done <<< "$staged"
+
+if [ "$hits" -gt 0 ]; then
+  echo "" >&2
+  echo "✗ $hits file(s) carry leakage. Scrub them (see claude/skills/generalize-config) and re-commit." >&2
+  exit 1
+fi
+exit 0
