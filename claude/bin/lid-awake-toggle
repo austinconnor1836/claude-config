@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# lid-awake-toggle (macOS) — keep this Mac awake with the lid CLOSED while on charger,
+# so it stays remoteable (SSH / Screen Sharing / a remote-desktop client) with no external display.
+#
+# Mechanism: `pmset -c disablesleep` (AC power only). When 1, macOS never sleeps on
+# AC, including on lid-close, without requiring an external monitor. Battery behavior
+# is untouched, so unplugging still sleeps normally.
+#
+# Usage: lid-awake-toggle [on|off|toggle|status]
+#   on      -> sudo pmset -c disablesleep 1
+#   off     -> sudo pmset -c disablesleep 0
+#   toggle  -> flip current state (default)
+#   status  -> report current state, no change
+set -euo pipefail
+
+# Read the live AC-power DisableSleep value. The line only appears when set to 1,
+# so absence == disabled.
+current_state() {
+  if pmset -g custom 2>/dev/null \
+      | awk '/^AC Power:/{f=1; next} /^[A-Za-z]/{f=0} f' \
+      | grep -qiE 'disablesleep[[:space:]]+1'; then
+    echo "on"
+  else
+    echo "off"
+  fi
+}
+
+report() {
+  if [[ "$(current_state)" == "on" ]]; then
+    echo "Lid-awake (closed-lid on charger): ENABLED"
+  else
+    echo "Lid-awake (closed-lid on charger): DISABLED"
+  fi
+}
+
+set_state() {
+  # $1 = 1 (on) or 0 (off)
+  sudo pmset -c disablesleep "$1"
+}
+
+arg="${1:-toggle}"
+case "$arg" in
+  on|enable)   set_state 1 ;;
+  off|disable) set_state 0 ;;
+  status)      report; exit 0 ;;
+  toggle|"")
+    if [[ "$(current_state)" == "on" ]]; then set_state 0; else set_state 1; fi
+    ;;
+  *)
+    echo "Unknown argument: $arg (expected on|off|toggle|status)" >&2
+    exit 2 ;;
+esac
+
+report

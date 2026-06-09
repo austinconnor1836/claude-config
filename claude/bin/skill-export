@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# skill-export — bundle a Claude Code skill/command into a single self-contained
+# install packet (markdown) that another agent on another machine can recreate.
+#
+# Usage: skill-export <name>
+#
+# Discovery (transitive closure):
+#   1. Locate the entry file: ~/.claude/skills/<name>/SKILL.md  (whole dir)
+#      else ~/.claude/commands/<name>.md
+#   2. Grep every included file for ~/.claude and $HOME/.claude path tokens;
+#      pull those files in too, recursively, until the set stops growing.
+#   3. Scan settings.json / settings.local.json for hook entries whose command
+#      references any included file; emit them as a merge snippet.
+#   4. Files under ~/.config, missing files, and anything that looks like a
+#      secret (key/token/secret/password/credential/.pem/.env) are listed as
+#      EXTERNAL deps — their contents are NEVER included in the packet.
+#   5. `# Requires:` comment lines in scripts are surfaced as a deps checklist.
+#
+# Output: the packet markdown on stdout.  (bash 3.2 compatible — no assoc arrays)
+set -eu
+
+HOME_DIR="$HOME"
+CLAUDE_DIR="$HOME_DIR/.claude"
+TAB="$(printf '\t')"
+
+name="${1:-}"
+if [ -z "$name" ]; then
+  echo "Usage: skill-export <skill-or-command-name>" >&2
+  exit 2
+fi
+name="${name#/}"  # tolerate a leading slash
+
+# State held as newline-delimited strings (bash 3.2 has no associative arrays).
+INCLUDED=""        # one absolute path per line (contents WILL be shipped)
+EXTERNAL=""        # "path<TAB>reason" per line (contents NOT shipped)
+RUNTIME=""         # one absolute path per line (auto-created state, not shipped)
+WORK=""            # queue of absolute paths to scan
+
+# --- locate entry file(s) -----------------------------------------------------
+entry_kind=""
+SEED=""
+if [ -f "$CLAUDE_DIR/skills/$name/SKILL.md" ]; then
+  entry_kind="skill"
+  SEED="$(find "$CLAUDE_DIR/skills/$name" -type f)"
+elif [ -f "$CLAUDE_DIR/commands/$name.md" ]; then
+  entry_kind="command"
+  SEED="$CLAUDE_DIR/commands/$name.md"
+else
+  echo "Not found: no ~/.claude/skills/$name/SKILL.md and no ~/.claude/commands/$name.md" >&2
+  exit 1
+fi
+
+# --- helpers ------------------------------------------------------------------
+is_secret() {
+  case "$(basename "$1")" in
+    *key*|*secret*|*token*|*password*|*credential*|*.pem|*.env|*.env.*) return 0 ;;
+  esac
+  return 1
+}
+relhome() { printf '%s' "${1/#$HOME_DIR/\$HOME}"; }
+
+contains_line() {  # contains_line <multiline-string> <exact-line>
+  printf '%s\n' "$1" | grep -qxF "$2"
+}
+
+consider() {
+  p="$1"
+  p="${p/#\~/$HOME_DIR}"
+  p="${p/#\$HOME/$HOME_DIR}"
+  p="${p/#\$\{HOME\}/$HOME_DIR}"
+  [ -z "$p" ] && return 0
+  contains_line "$INCLUDED" "$p" && return 0
+  printf '%s\n' "$EXTERNAL" | cut -f1 | grep -qxF "$p" && return 0
+  if [ ! -f "$p" ]; then
+    EXTERNAL="$EXTERNAL$p${TAB}referenced but not present on this machine
+"
+    return 0
+  fi
+  if is_secret "$p"; then
+    EXTERNAL="$EXTERNAL$p${TAB}SECRET — recreate by hand on the target, never paste
+"
+    return 0
+  fi
+  case "$p" in
+    "$CLAUDE_DIR/commands/"*|"$CLAUDE_DIR/hooks/"*|"$CLAUDE_DIR/bin/"*|"$CLAUDE_DIR/skills/"*) : ;;
+    "$CLAUDE_DIR/"*)
+       RUNTIME="$RUNTIME$p
+"
+       return 0 ;;
+    *) EXTERNAL="$EXTERNAL$p${TAB}outside ~/.claude — provide separately on the target
+"
+       return 0 ;;
+  esac
+  if ! grep -Iq . "$p" 2>/dev/null; then
+    RUNTIME="$RUNTIME$p
+"
+    return 0
+  fi
+  INCLUDED="$INCLUDED$p
+"
+  WORK="$WORK$p
+"
+}
+
+# seed
+printf '%s\n' "$SEED" | while IFS= read -r f; do [ -n "$f" ] && echo "$f"; done >/dev/null
+OLDIFS="$IFS"; IFS='
+'
+for f in $SEED; do consider "$f"; done
+IFS="$OLDIFS"
+
+# transitive closure
+while :; do
+  next="$(printf '%s' "$WORK" | sed -n '1p')"
+  [ -z "$next" ] && break
+  WORK="$(printf '%s' "$WORK" | sed '1d')"
+  refs="$(grep -oE '(\$\{?HOME\}?|~)/\.(claude|config)/[A-Za-z0-9._/-]+' "$next" 2>/dev/null | sort -u || true)"
+  OLDIFS="$IFS"; IFS='
+'
+  for tok in $refs; do [ -n "$tok" ] && consider "$tok"; done
+  IFS="$OLDIFS"
+done
+
+INC_SORTED="$(printf '%s' "$INCLUDED" | grep -v '^$' | sort -u || true)"
+
+# --- settings.json hook entries referencing any included file -----------------
+settings_merge=""
+for sf in "$CLAUDE_DIR/settings.json" "$CLAUDE_DIR/settings.local.json"; do
+  [ -f "$sf" ] || continue
+  needles="$(printf '%s\n' "$INC_SORTED" | grep -v '^$' | sed "s#^$HOME_DIR/##" | jq -R . | jq -s . 2>/dev/null || echo '[]')"
+  merge="$(jq --argjson needles "$needles" '
+    def matches($cmd): any($needles[]; . as $n | $cmd | contains($n));
+    (.hooks // {}) as $h
+    | reduce ($h | keys[]) as $event ({};
+        ( $h[$event]
+          | map(.hooks |= map(select(matches(.command // ""))))
+          | map(select((.hooks | length) > 0)) ) as $matched
+        | if ($matched | length) > 0 then . + { ($event): $matched } else . end)
+    | if (. | length) > 0 then { hooks: . } else empty end
+  ' "$sf" 2>/dev/null || true)"
+  if [ -n "$merge" ]; then settings_merge="$merge"; break; fi
+done
+
+# --- Requires: comment lines across included scripts --------------------------
+REQUIRES=""
+OLDIFS="$IFS"; IFS='
+'
+for f in $INC_SORTED; do
+  [ -n "$f" ] || continue
+  r="$(grep -hoE '#[[:space:]]*Requires:.*' "$f" 2>/dev/null | sed -E 's/^#[[:space:]]*Requires:[[:space:]]*//' || true)"
+  [ -n "$r" ] && REQUIRES="$REQUIRES$r
+"
+done
+IFS="$OLDIFS"
+REQUIRES="$(printf '%s' "$REQUIRES" | grep -v '^$' | sort -u || true)"
+
+file_count="$(printf '%s\n' "$INC_SORTED" | grep -c . || true)"
+
+# --- emit packet --------------------------------------------------------------
+emit() { printf '%s\n' "$1"; }
+
+emit "# Skill install packet: \`/$name\`"
+emit ""
+emit "_Self-contained transfer bundle generated by \`skill-export\`. Paste this whole packet to the receiving Claude Code agent (or run the one-shot installer at the bottom)._"
+emit ""
+emit "**Entry kind:** $entry_kind  •  **Files:** $file_count"
+emit ""
+emit "## Receiving agent — do this"
+emit ""
+emit "1. Recreate every file in the **Files** section at its exact path with its stated mode (or just run the **One-shot installer** block — it does all of this)."
+emit "2. Merge the **settings.json** snippet into \`~/.claude/settings.json\` under \`.hooks\` (append to existing event arrays; create them if absent). Hook commands use \`\$HOME\`, which Claude Code expands."
+emit "3. Satisfy the **External dependencies** checklist — install missing binaries and create any secret files BY HAND (they are deliberately not in this packet)."
+emit "4. Verify: run \`/$name help\` (or \`/$name status\`) and confirm it responds."
+emit ""
+
+emit "## Files"
+emit ""
+OLDIFS="$IFS"; IFS='
+'
+for f in $INC_SORTED; do
+  [ -n "$f" ] || continue
+  mode="$(stat -f '%Lp' "$f" 2>/dev/null || echo 644)"
+  emit "### \`$(relhome "$f")\` (mode \`$mode\`)"
+  emit ""
+  emit '```'
+  cat "$f"
+  emit '```'
+  emit ""
+done
+IFS="$OLDIFS"
+
+if [ -n "$settings_merge" ]; then
+  emit "## settings.json merge"
+  emit ""
+  emit "Merge these hook entries into \`~/.claude/settings.json\` under \`.hooks\` (don't clobber existing entries — append):"
+  emit ""
+  emit '```json'
+  printf '%s\n' "$settings_merge" | jq .
+  emit '```'
+  emit ""
+else
+  emit "## settings.json merge"
+  emit ""
+  emit "_No settings.json hook wiring references this skill's files._"
+  emit ""
+fi
+
+emit "## External dependencies (NOT included — provide on the target)"
+emit ""
+if [ -n "$REQUIRES" ]; then
+  emit "Declared \`Requires:\` lines from the scripts:"
+  emit ""
+  OLDIFS="$IFS"; IFS='
+'
+  for r in $REQUIRES; do [ -n "$r" ] && emit "- $r"; done
+  IFS="$OLDIFS"
+  emit ""
+fi
+EXT_CLEAN="$(printf '%s' "$EXTERNAL" | grep -v '^$' | sort -u || true)"
+if [ -n "$EXT_CLEAN" ]; then
+  emit "Referenced paths not shipped in this packet:"
+  emit ""
+  OLDIFS="$IFS"; IFS='
+'
+  for line in $EXT_CLEAN; do
+    p="$(printf '%s' "$line" | cut -f1)"
+    reason="$(printf '%s' "$line" | cut -f2-)"
+    emit "- \`$(relhome "$p")\` — $reason"
+  done
+  IFS="$OLDIFS"
+  emit ""
+else
+  emit "_No external file references detected._"
+  emit ""
+fi
+
+RT_CLEAN="$(printf '%s' "$RUNTIME" | grep -v '^$' | sort -u || true)"
+if [ -n "$RT_CLEAN" ]; then
+  emit "## Runtime state (auto-created — NOT shipped)"
+  emit ""
+  emit "These paths are created by the skill at runtime (caches, toggle/state files). The target machine generates them on first use; nothing to copy:"
+  emit ""
+  OLDIFS="$IFS"; IFS='
+'
+  for p in $RT_CLEAN; do emit "- \`$(relhome "$p")\`"; done
+  IFS="$OLDIFS"
+  emit ""
+fi
+
+# --- one-shot installer (base64 — robust against any file content) ------------
+emit "## One-shot installer (base64)"
+emit ""
+emit "Run this on the target machine to recreate every shipped file with correct modes. (Does NOT touch settings.json or secrets — handle those per the sections above.)"
+emit ""
+emit '```bash'
+emit "set -eu"
+OLDIFS="$IFS"; IFS='
+'
+for f in $INC_SORTED; do
+  [ -n "$f" ] || continue
+  mode="$(stat -f '%Lp' "$f" 2>/dev/null || echo 644)"
+  rel="$(relhome "$f")"
+  b64="$(base64 < "$f" | tr -d '\n')"
+  emit "mkdir -p \"\$(dirname \"$rel\")\""
+  emit "base64 --decode > \"$rel\" <<'SKILLEXPORT_EOF'"
+  emit "$b64"
+  emit "SKILLEXPORT_EOF"
+  emit "chmod $mode \"$rel\""
+done
+IFS="$OLDIFS"
+emit 'echo "Installed '"/$name"' — now merge settings.json and satisfy external deps."'
+emit '```'
