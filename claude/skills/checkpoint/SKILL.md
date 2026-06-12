@@ -6,6 +6,12 @@ allowed-tools: Bash, Read, Write, Edit
 
 Save a resume-here marker for the current conversation as a project memory. Use when the user is pausing mid-task and wants to come back to this exact thread later.
 
+## Sibling skill — `/restart-session`
+
+`checkpoint` is **save-only** — it writes the memory pointer and stops. The user re-launches Claude later (whenever) by following the memory.
+
+`/restart-session` is the **action-completing twin** — it does what `checkpoint` does PLUS writes restart-trigger files under `~/.claude/` AND prints (or auto-runs, via opt-in `cclaude` wrapper) the relaunch command. Use `/restart-session` when the user wants to **immediately** relaunch (context filling, model swap, clean reset mid-task). Use `checkpoint` when the pause is open-ended ("I'm walking away, may come back tomorrow").
+
 ## Steps
 
 ### 1. Locate the current project's memory directory

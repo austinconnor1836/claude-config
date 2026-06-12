@@ -25,7 +25,11 @@ printing the description plus a one-line note that the skill takes no arguments.
 
 You have a persistent file-based memory at
 `~/.claude/projects/<project-slug>/memory/` (the slug is the project's working-directory
-path with `/` replaced by `-`). Each memory is one file holding one fact, with frontmatter:
+path with **both `/` and `.` replaced by `-`** — so
+`/Users/austin/Developer/polemicyst/polemicyst.com` slugs to
+`-Users-austin-Developer-polemicyst-polemicyst-com`. Decoding back is lossy:
+once `.` and `/` both become `-` there's no way to recover the boundary without
+checking disk). Each memory is one file holding one fact, with frontmatter:
 
 ```markdown
 ---
@@ -58,6 +62,30 @@ exists before relying on it.
 
 To route a new learning to its correct home (memory vs a convention vs a hook vs a skill),
 use the `/codify` skill.
+
+## UI/UX preferences
+
+Cross-project user-facing UI rules that apply on every project I work on.
+
+### Dashboards must be mobile-friendly
+
+Every user-facing dashboard — admin panels, status pages, metrics views, internal tools,
+ops surfaces — must work on iPhone-class viewports. That means: responsive layout (no
+fixed desktop widths), touch-friendly hit targets (≥ 44px), readable text at default
+mobile font size, no horizontal scroll on portrait phones, and any data table must
+either collapse to cards on small viewports or be horizontally scrollable inside its
+container (not making the whole page scroll).
+
+**Why:** I work remotely from iPhone / iPad via Tailscale and need to read + interact
+with these dashboards from those devices. A desktop-only dashboard is functionally
+broken for me — I lose the ability to check the system from anywhere.
+
+**How to apply:** When generating or reviewing any page under `/admin/*`, `/dashboard*`,
+`/status`, `/metrics`, `/ops*`, or any analogous internal route, default to Tailwind
+mobile-first breakpoints (`sm:`/`md:`/`lg:` ascending) and verify the rendered output
+works at a 390 × 844 viewport before reporting the task done. If a dashboard genuinely
+cannot collapse to mobile (e.g. a wide grid that loses meaning without two dimensions),
+say so explicitly rather than ship a desktop-only version silently.
 
 ## Project conventions
 

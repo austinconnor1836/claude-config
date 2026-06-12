@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""
+auto-name-conversation — derive + apply a custom title to the current Claude
+Code conversation.
+
+Dual-mode entry point:
+
+  HOOK MODE (UserPromptSubmit):
+    Invoked by Claude Code with a JSON payload on stdin (`session_id`,
+    `transcript_path`, `cwd`, `prompt`, ...). If the conversation has not
+    already been titled (either via the JSONL itself OR via our per-session
+    marker file), derive a slug from the first real user message and append
+    a custom-title record to the JSONL.
+
+    Hook mode ALWAYS exits 0 — it must never break the user's turn.
+
+  MANUAL MODE (Skill invocation: `auto-name-conversation [name|--force]`):
+    Reads CLAUDE_SESSION_ID / CLAUDE_TRANSCRIPT_PATH / CLAUDE_PROJECT_DIR
+    from the environment when present; otherwise discovers the most recently
+    modified JSONL for the current cwd's project slug.
+
+    - No args                 -> behave like the hook, but ignore the marker
+                                 (force-evaluate).
+    - `<some name>`           -> set the title to that name verbatim.
+    - `--force` or `force`    -> same as no-arg force run.
+    - `help` / `--help` / -h  -> print usage + exit.
+
+How titling actually works:
+  Claude Code's UI reads a `{"type":"custom-title","customTitle":"...",
+  "sessionId":"..."}` record from the session JSONL. Appending such a record
+  to the live JSONL applies the title to subsequent reads (works on
+  session-resume; current session may or may not pick it up live depending
+  on UI caching).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+HOME = Path(os.path.expanduser("~"))
+PROJECTS_DIR = HOME / ".claude" / "projects"
+MAX_NAME_LEN = 60
+MIN_PROMPT_LEN = 10
+
+
+# ---------- shared helpers ----------
+
+def project_slug_for(cwd: str) -> str:
+    """Translate a working-directory path into Claude Code's project slug."""
+    # Claude Code's slug format: replace `/` with `-`, with a leading dash for
+    # absolute paths. Drop any trailing slash first.
+    cwd = cwd.rstrip("/")
+    return cwd.replace("/", "-")
+
+
+def marker_path(slug: str, session_id: str) -> Path:
+    return PROJECTS_DIR / slug / f"{session_id}.named"
+
+
+def jsonl_path(slug: str, session_id: str) -> Path:
+    return PROJECTS_DIR / slug / f"{session_id}.jsonl"
+
+
+def already_titled(jsonl: Path) -> bool:
+    """Return True if the JSONL contains a custom-title record."""
+    try:
+        with jsonl.open("r", encoding="utf-8") as f:
+            for line in f:
+                if '"custom-title"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if rec.get("type") == "custom-title" and rec.get("customTitle"):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def first_real_user_prompt(jsonl: Path) -> str | None:
+    """Find the first user message that is real free-text (not a tool_result
+    or a `<system-reminder>` block)."""
+    try:
+        f = jsonl.open("r", encoding="utf-8")
+    except OSError:
+        return None
+    with f:
+        for line in f:
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("type") != "user":
+                continue
+            msg = rec.get("message") or {}
+            content = msg.get("content")
+            text = ""
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                # First text block; skip tool_result blocks.
+                for c in content:
+                    if isinstance(c, dict) and c.get("type") == "text":
+                        text = c.get("text") or ""
+                        break
+            text = text.strip()
+            if not text:
+                continue
+            # Skip auto-injected wrapper turns (system reminders, local-command
+            # caveats, tool-result blocks rendered as a list-repr).
+            stripped = text.lstrip()
+            if stripped.startswith("<system-reminder") \
+               or stripped.startswith("<local-command-") \
+               or stripped.startswith("<command-") \
+               or stripped.startswith("[{"):
+                continue
+            if len(text) < MIN_PROMPT_LEN:
+                continue
+            return text
+    return None
+
+
+# Lead-in phrases we strip before sluggifying.
+_LEAD_INS = [
+    r"so\s+",
+    r"hey[, ]*",
+    r"hi[, ]*",
+    r"please\s+",
+    r"could you\s+",
+    r"can you\s+",
+    r"would you\s+",
+    r"i want to\s+",
+    r"i'd like to\s+",
+    r"i would like to\s+",
+    r"i need to\s+",
+    r"help me\s+",
+    r"let's\s+",
+    r"lets\s+",
+]
+
+
+def derive_name(prompt: str) -> str:
+    """Slugify the prompt into a 4-7 word kebab-case title, <= 60 chars."""
+    text = prompt.strip()
+    # Drop fenced code blocks and inline backticks.
+    text = re.sub(r"```[\s\S]*?```", " ", text)
+    text = text.replace("`", " ")
+    # Drop URLs.
+    text = re.sub(r"https?://\S+", " ", text)
+    # Collapse whitespace and lowercase for lead-in detection.
+    text_lower = re.sub(r"\s+", " ", text).strip().lower()
+    # Repeatedly strip lead-ins (e.g. "so i want to ..." -> strip "so " then
+    # strip "i want to "). Cap iterations so a pathological input can't loop.
+    for _ in range(4):
+        progressed = False
+        for lead in _LEAD_INS:
+            m = re.match(lead, text_lower)
+            if m:
+                text_lower = text_lower[m.end():]
+                progressed = True
+                break
+        if not progressed:
+            break
+    # Take only the first sentence/clause.
+    text_lower = re.split(r"[.?!\n]", text_lower, maxsplit=1)[0]
+    # Keep alphanumerics + spaces.
+    words = re.findall(r"[a-z0-9]+", text_lower)
+    # Cap word count.
+    words = words[:7]
+    # Drop very short trailing fillers ("a", "i", "to") if we already have 4+
+    while len(words) > 4 and len(words[-1]) <= 1:
+        words.pop()
+    if len(words) < 2:
+        return ""
+    slug = "-".join(words)
+    if len(slug) > MAX_NAME_LEN:
+        # Trim back to the last full word boundary so we don't end mid-word.
+        cut = slug[:MAX_NAME_LEN]
+        last_dash = cut.rfind("-")
+        if last_dash >= MAX_NAME_LEN // 2:
+            cut = cut[:last_dash]
+        slug = cut.rstrip("-")
+    return slug
+
+
+def write_custom_title(jsonl: Path, session_id: str, title: str) -> bool:
+    """Append a custom-title record to the JSONL. Returns True on success."""
+    record = {
+        "type": "custom-title",
+        "customTitle": title,
+        "sessionId": session_id,
+    }
+    line = json.dumps(record, separators=(",", ":")) + "\n"
+    try:
+        # Append-only; line-buffered write so partial-line corruption is rare.
+        with jsonl.open("a", encoding="utf-8") as f:
+            f.write(line)
+        return True
+    except OSError as e:
+        print(f"auto-name-conversation: failed to write title: {e}", file=sys.stderr)
+        return False
+
+
+def touch_marker(slug: str, session_id: str) -> None:
+    p = marker_path(slug, session_id)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    except OSError:
+        pass
+
+
+def fallback_name(session_id: str) -> str:
+    short = session_id.split("-")[0][:8] if session_id else "session"
+    return f"untitled-{short}"
+
+
+# ---------- mode dispatch ----------
+
+def run(session_id: str, transcript_path: str | None, cwd: str,
+        forced_title: str | None, force: bool, verbose: bool) -> int:
+    """Core flow. Returns 0 on success/no-op, non-zero only in manual mode
+    when a hard error should be surfaced."""
+    if not session_id:
+        if verbose:
+            print("auto-name-conversation: no session_id; cannot apply title.",
+                  file=sys.stderr)
+        return 0
+
+    slug = project_slug_for(cwd) if cwd else None
+    # Prefer the transcript_path we were handed (most reliable). Fall back to
+    # synthesizing it from slug+session_id.
+    jsonl = Path(transcript_path) if transcript_path else None
+    if (not jsonl or not jsonl.exists()) and slug:
+        candidate = jsonl_path(slug, session_id)
+        if candidate.exists():
+            jsonl = candidate
+    if not jsonl or not jsonl.exists():
+        if verbose:
+            print(f"auto-name-conversation: no transcript JSONL found "
+                  f"(session={session_id}, cwd={cwd}).", file=sys.stderr)
+        return 0
+    # Backfill slug from the transcript path if we still don't have it.
+    if not slug:
+        slug = jsonl.parent.name
+
+    marker = marker_path(slug, session_id)
+
+    # Idempotence: hook mode short-circuits on marker; manual mode forces past it.
+    if marker.exists() and not force and not forced_title:
+        if verbose:
+            print(f"auto-name-conversation: already ran for this session "
+                  f"(marker {marker}).", file=sys.stderr)
+        return 0
+
+    # If a title already exists in the JSONL and we weren't asked to override,
+    # touch the marker and exit.
+    titled = already_titled(jsonl)
+    if titled and not forced_title:
+        touch_marker(slug, session_id)
+        if verbose:
+            print(f"auto-name-conversation: session already titled.",
+                  file=sys.stderr)
+        return 0
+
+    # Compute the title.
+    if forced_title:
+        title = sanitize_explicit_name(forced_title)
+        source = "explicit"
+    else:
+        prompt = first_real_user_prompt(jsonl)
+        title = derive_name(prompt) if prompt else ""
+        if not title:
+            title = fallback_name(session_id)
+            source = "fallback"
+        else:
+            source = "derived"
+
+    if not title:
+        # Shouldn't happen, but be safe.
+        touch_marker(slug, session_id)
+        return 0
+
+    ok = write_custom_title(jsonl, session_id, title)
+    if ok:
+        touch_marker(slug, session_id)
+        # In manual mode: visible confirmation. In hook mode: silent.
+        if verbose:
+            print(f"auto-name-conversation: set title to '{title}' ({source}).")
+    else:
+        if verbose:
+            print(f"auto-name-conversation: failed to apply title '{title}'.",
+                  file=sys.stderr)
+        return 1 if verbose else 0
+    return 0
+
+
+def sanitize_explicit_name(name: str) -> str:
+    name = name.strip()
+    if len(name) > MAX_NAME_LEN:
+        name = name[:MAX_NAME_LEN].rstrip()
+    return name
+
+
+# ---------- entry points ----------
+
+def stdin_has_data(timeout_s: float = 0.05) -> bool:
+    """True if stdin has bytes available within `timeout_s`. Used to decide
+    hook-vs-manual without blocking when there's no payload."""
+    if sys.stdin.isatty():
+        return False
+    try:
+        import select
+        r, _, _ = select.select([sys.stdin], [], [], timeout_s)
+        return bool(r)
+    except Exception:
+        return False
+
+
+def parse_stdin_payload() -> dict:
+    """Hook mode: read JSON payload from stdin. Caller must have already
+    confirmed via `stdin_has_data()` that stdin has bytes — otherwise this
+    will block."""
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        return {}
+    if not raw.strip():
+        return {}
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+
+
+def discover_latest_session_for_cwd(cwd: str) -> tuple[str, Path] | None:
+    """Manual fallback: pick the most recently modified JSONL in the project
+    slug dir for `cwd`. Returns (session_id, jsonl_path)."""
+    slug = project_slug_for(cwd)
+    d = PROJECTS_DIR / slug
+    if not d.is_dir():
+        return None
+    best: tuple[float, Path] | None = None
+    for p in d.glob("*.jsonl"):
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            continue
+        if best is None or mt > best[0]:
+            best = (mt, p)
+    if best is None:
+        return None
+    session_id = best[1].stem
+    return session_id, best[1]
+
+
+def print_help() -> None:
+    print(
+        "auto-name-conversation — derive + apply a title to the current conversation.\n"
+        "\n"
+        "Usage:\n"
+        "  auto-name-conversation                   # force-derive a name (manual)\n"
+        "  auto-name-conversation <name>            # set title explicitly\n"
+        "  auto-name-conversation --force           # ignore the per-session marker\n"
+        "  auto-name-conversation help              # this help\n"
+        "\n"
+        "Hook mode: invoke with a Claude Code UserPromptSubmit JSON payload on stdin\n"
+        "(fields: session_id, transcript_path, cwd). Hook mode is idempotent via the\n"
+        "marker file at ~/.claude/projects/<slug>/<sid>.named.\n"
+    )
+
+
+def main(argv: list[str]) -> int:
+    args = [a for a in argv[1:] if a]
+    # Hook mode is identified by stdin having data ready (the Claude Code
+    # harness pipes a JSON payload in). Manual mode (Skill tool, terminal,
+    # etc.) gets no stdin — we must NOT block trying to read it.
+    is_hook = stdin_has_data()
+
+    # Help passthrough.
+    if args and args[0].lower() in {"help", "--help", "-h", "?"}:
+        print_help()
+        return 0
+
+    force = False
+    explicit_name: str | None = None
+    if args:
+        if args[0] in {"--force", "force"}:
+            force = True
+        else:
+            # Join all remaining args as the explicit name.
+            explicit_name = " ".join(args)
+
+    payload = parse_stdin_payload() if is_hook else {}
+
+    session_id = (
+        payload.get("session_id")
+        or os.environ.get("CLAUDE_SESSION_ID", "")
+        or ""
+    )
+    transcript_path = (
+        payload.get("transcript_path")
+        or os.environ.get("CLAUDE_TRANSCRIPT_PATH", "")
+        or ""
+    )
+    cwd = (
+        payload.get("cwd")
+        or os.environ.get("CLAUDE_PROJECT_DIR", "")
+        or os.getcwd()
+    )
+
+    # Manual mode without env hints: fall back to "latest JSONL for this cwd".
+    if not is_hook and (not session_id or not transcript_path):
+        found = discover_latest_session_for_cwd(cwd)
+        if found:
+            session_id = session_id or found[0]
+            transcript_path = transcript_path or str(found[1])
+
+    # Manual mode should always force past the marker (so re-running after a
+    # silent hook actually does something visible).
+    if not is_hook:
+        force = True
+
+    # Only chatter when a human / Skill invocation called us. Hook stays silent.
+    verbose = not is_hook
+    try:
+        return run(
+            session_id=session_id,
+            transcript_path=transcript_path,
+            cwd=cwd,
+            forced_title=explicit_name,
+            force=force,
+            verbose=verbose,
+        )
+    except Exception as e:
+        # Hook mode must NEVER break the user's turn — swallow everything.
+        if is_hook:
+            print(f"auto-name-conversation: hook error: {e}", file=sys.stderr)
+            return 0
+        print(f"auto-name-conversation: error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

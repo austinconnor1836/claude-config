@@ -1,0 +1,7 @@
+# Runtime state — never commit these
+auth-token
+server.pid
+server.log
+access.log
+*.pid
+*.log

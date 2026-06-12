@@ -1,0 +1,6 @@
+# Python virtualenv created on first run
+.venv/
+
+# Compiled python
+__pycache__/
+*.pyc
