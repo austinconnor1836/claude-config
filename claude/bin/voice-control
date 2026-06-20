@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# voice-control — toggle / restart / DIAGNOSE / heal macOS Voice Control (the
+# non-Wispr "just talk → text → run commands" speech engine).
+#
+# WHY THIS EXISTS: macOS SIP refuses every command-line way to restart Voice
+# Control's listener — `kill` (soft) is ignored by a hung process, and
+# `launchctl kickstart` errors 150. The ONLY thing the OS honors is flipping the
+# System Settings → Accessibility → Voice Control checkbox. This script drives
+# that checkbox via AppleScript (force-frontmost + snapshot-retry, because macOS
+# 26's SwiftUI Settings tree reads intermittently), and uses the `defaults` flag
+# `com.apple.Accessibility CommandAndControlEnabled` as the reliable source of truth.
+#
+# The KEY lesson (a prior debugging session missed it): when Voice Control stops
+# transcribing, its listener process is usually HUNG and ignores soft `kill` — only
+# `kill -9` clears it. `restart` does off → kill -9 stale listener → on.
+#
+# THE RECURRING REMOTE↔PHYSICAL BREAKAGE (the `mic` subcommand): Jump Desktop (and
+# OBS / BlackHole / Loopback) install VIRTUAL audio input devices. When you connect
+# remotely, Jump flips the SYSTEM DEFAULT INPUT to "Jump Desktop Microphone" so the
+# Mac hears your remote client. When you disconnect and sit down PHYSICALLY, it
+# never flips back — so every app on "default input", Voice Control included, hears
+# digital silence (a -91 dB floor) and you waste a session "debugging the mic". The
+# fix is one line: switch the default input back to a real device. `mic` does that;
+# `restart` does it too (a stuck input is a common reason transcription died). If
+# the real mic STILL delivers silence (typically right after a reboot, when
+# CoreAudio came up bound to the dead virtual device), `restart-audio` kicks
+# coreaudiod (needs your password).
+#
+# Usage:
+#   voice-control status        # show enabled flag + listener pid
+#   voice-control on            # enable (idempotent)
+#   voice-control off           # disable (idempotent)
+#   voice-control toggle        # flip current state   (default if no arg)
+#   voice-control restart       # heal input → off → kill -9 hung listener → on
+#   voice-control diagnose      # run the full decision tree + ranked verdict
+#   voice-control mic           # heal a stuck virtual default input (remote↔physical)
+#   voice-control restart-audio # sudo killall coreaudiod (mic delivers silence after reboot)
+set -u
+
+FLAG_DOMAIN="com.apple.Accessibility"
+FLAG_KEY="CommandAndControlEnabled"
+PANE_URL="x-apple.systempreferences:com.apple.Accessibility-Settings.extension?VoiceControl"
+
+# Input devices that carry NO live voice when you're physically at the machine —
+# Jump Desktop's remote passthrough, OBS, and the usual loopback/aggregate drivers.
+VIRTUAL_INPUT_RE='Jump Desktop|OBS|BlackHole|Loopback|VB-?Cable|Soundflower|Aggregate|Multi-Output'
+
+vc_flag() { defaults read "$FLAG_DOMAIN" "$FLAG_KEY" 2>/dev/null || echo 0; }
+vc_pid()  { local p; p="$(pgrep -f VoiceControlUIService 2>/dev/null | head -1)"; [ -n "$p" ] && echo "$p"; }
+
+# Click the main Voice Control checkbox once (checkbox #1 of the pane, in reading
+# order). Opens + force-focuses the pane and retries the SwiftUI snapshot.
+vc_click_toggle() {
+  open "$PANE_URL" >/dev/null 2>&1
+  osascript <<'AS' >/dev/null 2>&1
+tell application "System Settings" to activate
+delay 1.0
+tell application "System Events"
+  tell process "System Settings"
+    with timeout of 60 seconds
+      set ec to {}
+      set snap to 0
+      repeat while snap < 12
+        set snap to snap + 1
+        try
+          set ec to entire contents of window 1
+        on error
+          set ec to {}
+        end try
+        set cbs to {}
+        repeat with e in ec
+          try
+            if role of e is "AXCheckBox" then set end of cbs to e
+          end try
+        end repeat
+        if (count of cbs) > 0 then
+          click (item 1 of cbs)
+          return "clicked"
+        end if
+        delay 0.5
+      end repeat
+      return "no-checkbox"
+    end timeout
+  end tell
+end tell
+AS
+}
+
+# Drive the flag to a desired value (0/1), clicking only if needed, then verify.
+vc_set() {
+  local want="$1" i
+  [ "$(vc_flag)" = "$want" ] && return 0
+  vc_click_toggle
+  for i in $(seq 1 10); do
+    [ "$(vc_flag)" = "$want" ] && return 0
+    sleep 0.5
+  done
+  [ "$(vc_flag)" = "$want" ]
+}
+
+# Read the popup values from the Voice Control pane (one of them is the Microphone).
+vc_pane_popups() {
+  open "$PANE_URL" >/dev/null 2>&1
+  osascript <<'AS' 2>/dev/null
+tell application "System Settings" to activate
+delay 1.0
+tell application "System Events"
+  tell process "System Settings"
+    with timeout of 30 seconds
+      set ec to {}
+      set snap to 0
+      repeat while snap < 10
+        set snap to snap + 1
+        try
+          set ec to entire contents of window 1
+        end try
+        if (count of ec) > 5 then exit repeat
+        delay 0.4
+      end repeat
+      set out to ""
+      repeat with e in ec
+        try
+          if role of e is "AXPopUpButton" then set out to out & (value of e as text) & linefeed
+        end try
+      end repeat
+      return out
+    end timeout
+  end tell
+end tell
+AS
+}
+
+# Count windows owned by the running listener (an active session shows an overlay).
+vc_overlay_count() {
+  osascript -e 'tell application "System Events" to tell (first process whose name contains "VoiceControl") to return (count of windows)' 2>/dev/null || echo "n/a"
+}
+
+# List avfoundation AUDIO input devices as "index<TAB>name".
+vc_audio_devices() {
+  ffmpeg -f avfoundation -list_devices true -i "" 2>&1 \
+    | awk '/AVFoundation audio devices/{a=1;next}
+           a && match($0,/\[[0-9]+\] /){
+             idx=substr($0,RSTART+1,RLENGTH-3);
+             name=substr($0,RSTART+RLENGTH);
+             print idx "\t" name;
+           }'
+}
+
+# --- Default-input device heal (the recurring remote↔physical breakage) --------
+vc_have_switch()   { command -v SwitchAudioSource >/dev/null; }
+vc_default_input() { vc_have_switch && SwitchAudioSource -t input -c 2>/dev/null; }
+vc_input_is_virtual() { printf '%s' "$1" | grep -qE "$VIRTUAL_INPUT_RE"; }
+
+# Pick a real, physically-present input to heal toward: prefer the built-in mic
+# (always present when you're at the machine, machine-name-agnostic), else the
+# first non-virtual device the Mac lists (e.g. a connected headset).
+vc_builtin_input() {
+  vc_have_switch || return 1
+  local list b
+  list="$(SwitchAudioSource -t input -a 2>/dev/null)"
+  b="$(printf '%s\n' "$list" | grep -E 'MacBook.*Microphone|Built-in.*Microphone|iMac.*Microphone|Studio.*Microphone' | head -1)"
+  [ -z "$b" ] && b="$(printf '%s\n' "$list" | grep -ivE "$VIRTUAL_INPUT_RE" | head -1)"
+  printf '%s' "$b"
+}
+
+# If the system default input is a stuck virtual device, switch it to a real one.
+# Prints what it did. Returns 0 only if it actually switched.
+vc_fix_input() {
+  if ! vc_have_switch; then
+    echo "   SwitchAudioSource not installed — can't heal the input device."
+    echo "   → brew install switchaudio-osx"
+    return 2
+  fi
+  local cur; cur="$(vc_default_input)"
+  if vc_input_is_virtual "$cur"; then
+    local target; target="$(vc_builtin_input)"
+    if [ -n "$target" ] && [ "$target" != "$cur" ]; then
+      SwitchAudioSource -t input -s "$target" >/dev/null 2>&1
+      echo "   default input was a virtual device (\"$cur\") → switched to \"$target\""
+      return 0
+    fi
+    echo "   default input is virtual (\"$cur\") but no real input device was found to switch to."
+    return 1
+  fi
+  echo "   default input is already a real device (\"$cur\") — left as-is"
+  return 1
+}
+
+vc_diagnose() {
+  echo "=== Voice Control diagnostic ==========================================="
+  command -v ffmpeg >/dev/null || echo "NOTE: ffmpeg not found — mic signal test skipped (brew install ffmpeg)."
+  vc_have_switch || echo "NOTE: SwitchAudioSource not found — default-input check skipped (brew install switchaudio-osx)."
+
+  local flag pid overlay
+  flag="$(vc_flag)"; pid="$(vc_pid || echo none)"; overlay="$(vc_overlay_count)"
+  echo
+  echo "1. Enabled flag : $([ "$flag" = 1 ] && echo "ON" || echo "OFF")  (CommandAndControlEnabled=$flag)"
+  echo "2. Listener pid : $pid    (VoiceControlUIService)"
+  echo "3. Overlay wins : $overlay   (>=1 = a live session is showing its mic overlay)"
+
+  echo
+  echo "4. Voice Control pane popups (one is the Microphone setting):"
+  vc_pane_popups | grep -v '^[[:space:]]*$' | sed 's/^/     - /' || echo "     (could not read pane)"
+
+  local def_in stuck=0
+  def_in="$(vc_default_input)"
+  if [ -n "$def_in" ]; then
+    vc_input_is_virtual "$def_in" && stuck=1
+    echo
+    echo "5. System default input device: \"$def_in\"$([ "$stuck" = 1 ] && echo "   ⚠️  VIRTUAL — voice won't reach the Mac when you're physically here")"
+  fi
+
+  echo
+  echo "6. Audio input devices the Mac sees:"
+  local devs; devs="$(vc_audio_devices)"
+  echo "$devs" | sed 's/^/     /'
+
+  local live_idx="" live_name="" live_db="" best=-200
+  if command -v ffmpeg >/dev/null && [ -n "$devs" ]; then
+    echo
+    echo "7. Mic signal test — TALK CONTINUOUSLY for ~6 seconds NOW..."
+    sleep 1
+    local i
+    for i in $(echo "$devs" | cut -f1); do
+      ffmpeg -f avfoundation -i ":$i" -t 6 -ac 1 -ar 16000 "/tmp/vcdiag-$i.wav" -y >/dev/null 2>&1 &
+    done
+    wait
+    while IFS=$'\t' read -r i name; do
+      [ -z "$i" ] && continue
+      local mx="-91"
+      if [ -f "/tmp/vcdiag-$i.wav" ]; then
+        mx="$(ffmpeg -i "/tmp/vcdiag-$i.wav" -af volumedetect -f null - 2>&1 | awk -F': ' '/max_volume/{print $2}' | tr -d ' dB')"
+        [ -z "$mx" ] && mx="-91"
+      fi
+      printf "     :%s  max=%s dB  %s\n" "$i" "$mx" "$name"
+      local mxint="${mx%%.*}"; mxint="${mxint:--91}"
+      if [ "$mxint" -gt "$best" ] 2>/dev/null; then best="$mxint"; live_idx="$i"; live_name="$name"; live_db="$mx"; fi
+      rm -f "/tmp/vcdiag-$i.wav"
+    done <<< "$devs"
+    echo
+    if [ "$best" -ge -80 ] 2>/dev/null; then
+      echo "   → Live mic (your voice): :$live_idx  $live_name  (max=$live_db dB)"
+    else
+      echo "   → NO device captured your voice (all near -91 dB silence)."
+    fi
+  fi
+
+  echo
+  echo "=== VERDICT ============================================================"
+  if [ "$flag" != 1 ]; then
+    echo "Voice Control is OFF. → run: voice-control on"
+  elif [ -n "$live_idx" ] && [ "$best" -ge -80 ] 2>/dev/null; then
+    # "healthy" requires a numeric listener pid AND a numeric overlay-window count >=1.
+    if ! [[ "$pid" =~ ^[0-9]+$ ]] || ! [[ "$overlay" =~ ^[0-9]+$ ]] || [ "$overlay" -lt 1 ]; then
+      echo "Enabled + your voice reaches the Mac (:$live_idx $live_name), but the listener"
+      echo "is hung/absent (pid=$pid, overlay=$overlay) → that's why nothing transcribes."
+      echo "  → run: voice-control restart   (off → kill -9 → on)"
+      echo "  → if STILL dead after restart: REBOOT (SIP blocks a full CLI reinit)."
+    else
+      echo "Mechanically healthy: enabled, listener up, overlay showing, voice reaching the Mic."
+      echo "  → If not transcribing, it's likely ASLEEP: say \"Wake up\" or click the overlay."
+      echo "  → Confirm the pane's Microphone popup (step 4) matches :$live_idx ($live_name)."
+    fi
+  elif [ "$stuck" = 1 ]; then
+    echo "Your voice isn't reaching the Mac because the SYSTEM DEFAULT INPUT is stuck on"
+    echo "a virtual device (\"$def_in\") — the classic remote↔physical breakage. Jump Desktop"
+    echo "flipped it on connect and never restored it when you sat down physically."
+    echo "  → run: voice-control mic   (switches the default input back to your real mic)"
+    echo "  → if the real mic STILL reads silence afterward (common right after a reboot):"
+    echo "      voice-control restart-audio   (kicks coreaudiod; needs your password)"
+  else
+    echo "Your voice is NOT reaching any Mac input (all silent), and the default input"
+    echo "(\"${def_in:-unknown}\") is already a real device."
+    echo "  → Check your AirPods/headset are connected to THIS Mac as an Input device,"
+    echo "    and watch System Settings → Sound → Input level move while you talk."
+    echo "  → If the meter is dead too: voice-control restart-audio (kick coreaudiod), else REBOOT."
+    echo "  → Then set Voice Control's Microphone popup (step 4) to the live device."
+  fi
+  echo "========================================================================"
+}
+
+cmd="${1:-toggle}"
+case "$cmd" in
+  status)
+    echo "Voice Control: $([ "$(vc_flag)" = 1 ] && echo ON || echo OFF)  (flag=$(vc_flag))"
+    echo "Listener pid:  $(vc_pid || echo none)"
+    [ -n "$(vc_default_input)" ] && echo "Default input: $(vc_default_input)"
+    ;;
+  on)      vc_set 1 && echo "Voice Control ON"  || { echo "failed to enable"; exit 1; } ;;
+  off)     vc_set 0 && echo "Voice Control OFF" || { echo "failed to disable"; exit 1; } ;;
+  toggle)  if [ "$(vc_flag)" = 1 ]; then vc_set 0 && echo "Voice Control OFF"; else vc_set 1 && echo "Voice Control ON"; fi ;;
+  mic)
+    echo "Healing the default input device…"
+    vc_fix_input
+    echo "Now: default input = \"$(vc_default_input)\""
+    echo "If your real mic still reads silence (common right after a reboot), run: voice-control restart-audio"
+    ;;
+  restart-audio)
+    echo "Restarting CoreAudio (sudo killall coreaudiod)…"
+    echo "  (CoreAudio auto-relaunches in ~2s; you'll be prompted for your password.)"
+    sudo killall coreaudiod && echo "  coreaudiod killed — it will relaunch automatically." \
+      || echo "  could not kill coreaudiod (wrong password or already restarting)."
+    ;;
+  restart)
+    echo "Restarting Voice Control…"
+    echo "Healing the default input device first:"
+    vc_fix_input
+    vc_set 0; sleep 2
+    pid="$(vc_pid)"; if [ -n "$pid" ]; then kill -9 "$pid" 2>/dev/null && echo "  killed hung listener $pid"; fi
+    sleep 1
+    vc_set 1 && echo "  re-enabled (new listener: $(vc_pid || echo 'pending'))"
+    echo "If it still won't transcribe, a reboot is the clean reset (SIP blocks a full CLI restart)."
+    ;;
+  diagnose|diag) vc_diagnose ;;
+  *) echo "usage: voice-control [status|on|off|toggle|restart|diagnose|mic|restart-audio]"; exit 2 ;;
+esac
