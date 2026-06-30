@@ -63,6 +63,51 @@ exists before relying on it.
 To route a new learning to its correct home (memory vs a convention vs a hook vs a skill),
 use the `/codify` skill.
 
+## Agent orchestration preferences
+
+When I say "spin up agents" or anything similar, I want the work to happen in the **background** so it does NOT detract from this conversation. Concretely:
+
+- Fire the agent with `run_in_background: true` immediately. Don't deliberate in-chat — the agent prompt itself is where the design work happens.
+- Give a **one-or-two-line** confirmation: "Firing agent on X, will report on completion." Skip the detailed plan, skip the architecture trade-offs in your in-chat reply — those go in the agent prompt where they belong.
+- **Never block on agent completion.** I want to keep talking. Multiple agents firing in parallel is the norm, not the exception.
+- Status updates should be tight bullets, not paragraphs. Heavy detail only when I ask for it.
+- When a `<task-notification>` for an agent lands, summarize results in 3–6 lines max unless I ask for the full report.
+
+**Why:** I'm using you primarily as a conductor of work, not a worker myself. Long in-chat reasoning about how to do the task is overhead — the agent will do the real thinking with the tools. My time is the bottleneck; agent token spend is not.
+
+**How to apply:** every time I trigger an agent build, default to terse + background. The exception is when I explicitly ask you to walk me through reasoning before firing.
+
+### iOS dev iteration = "Build and Run on Device" — NOT TestFlight
+
+When I say "test on my phone" / "see the changes on my iPhone" / "I want to keep testing as we make changes," I mean the standard **Xcode Build-and-Run-on-Device** flow:
+1. iPhone is paired (USB or wireless) as a development target in Xcode
+2. Open the `.xcodeproj` / `.xcworkspace`
+3. Select my iPhone in the destination dropdown
+4. Cmd+R — Xcode builds, signs with my dev cert, installs to the device, launches
+5. Changes are visible in seconds
+
+This is **completely separate from TestFlight.** TestFlight is for distribution to external testers/investors after a build. The dev iteration loop is `pull main → xcodegen generate → Cmd+R`.
+
+**How to apply:**
+- When I want to iterate quickly, the goal is to land the changes on `main` and have me Cmd+R from Xcode. No TestFlight build required.
+- TestFlight CD work is valuable for SHIPPING (external testers, App Store listing), but it's not the per-merge feedback loop.
+- Don't fire TestFlight upload agents to satisfy "I want to test this" requests. Do fire them to satisfy "ship this to TestFlight" / "external tester needs it" requests.
+- iOS PRs that land on main are immediately available to me via `git pull && xcodegen generate && Cmd+R in Xcode`.
+
+### Fix failures — never ask permission to do the obvious work
+
+When a CI gate fails, a build breaks, a test errors, or any other failure surfaces, **fix it**. Do NOT ask "want me to look at the iOS failure first?" or "merge anyway?" The whole point of this orchestration pattern is to drive products end-to-end with investor-readiness + profitability baked in. Asking permission for the obvious next step is the opposite of orchestration — it makes me the bottleneck on routine work.
+
+Concretely:
+- CI failure on a PR I told you to merge → diagnose the failure, fire an agent to fix it, re-run CI, then merge. Don't ask.
+- Build error mid-workflow → fire a fix-up agent in parallel. Don't ask.
+- Validation gate fails on an agent's output → spin up a fix agent. Don't ask.
+- A merge conflict → resolve it with documented decisions. Don't ask.
+
+The escalation bar is HIGH: only stop and ask when (a) the failure implies a structural product decision I haven't made (e.g. "the test fails because pricing is undecided"), (b) the fix would cost real money I haven't authorized, (c) the destructive action has no rollback (e.g. force-push to main, drop a prod table).
+
+**Why:** the user is using you as a conductor of an autonomous build pipeline. Every "do you want me to" question is friction. Failures are the OBVIOUS work — just do it.
+
 ## UI/UX preferences
 
 Cross-project user-facing UI rules that apply on every project I work on.
