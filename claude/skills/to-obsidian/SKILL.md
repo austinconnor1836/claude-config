@@ -1,6 +1,6 @@
 ---
 name: to-obsidian
-description: Append content to an Obsidian note at an absolute filesystem path. Accepts a path argument plus content from the conversation — text, code, or images. If the input is an image of a UML diagram (class, sequence, state, ER, activity, use case), convert it to a Mermaid code block. If the input is an image of source code (screenshot from a book/IDE/browser), transcribe it into a fenced code block with the detected language tag. If the input is any other image, embed it via an Obsidian image link. Triggers on "/to-obsidian", "paste this into Obsidian", "add this to my note at X", "append this to <vault path>".
+description: Append content to an Obsidian note at an absolute filesystem path. Accepts a path argument plus content from the conversation — text, code, or images. If the input is an image of a UML diagram (class, sequence, state, ER, activity, use case), convert it to a Mermaid code block. If the input is an image of source code (screenshot from a book/IDE/browser), transcribe it into a fenced code block with the detected language tag. If the input is a math/function plot or data chart, transcribe it into a Mermaid `xychart-beta` block (and a `$$…$$` LaTeX block when the underlying formula is visible). If the input is any other image, embed it via an Obsidian image link. Triggers on "/to-obsidian", "paste this into Obsidian", "add this to my note at X", "append this to <vault path>".
 allowed-tools: Read, Write, Edit, Bash
 ---
 
@@ -76,7 +76,33 @@ Walk through these cases in order:
       ````
     - If the image contains BOTH a diagram and code (e.g. a book figure with a code snippet beside it), produce two fenced blocks — one Mermaid, one code — in the order they appear visually.
 
-  - **Other image** (photo, chart, hand-drawing, screenshot of a UI, anything that isn't a diagram or code): save the image into an `attachments/` folder next to the note (`<note-parent-dir>/attachments/<timestamp>-<short-name>.<ext>`) and append an Obsidian embed: `![[attachments/<filename>]]`. If you can't access the raw image bytes, fall back to a placeholder `![[<filename>]]` link and tell the user they'll need to drop the file in manually.
+  - **Math / function plot or data chart image** (a graph of a function like exponential decay, normal curve, sine wave; a histogram; a scatter/line chart of data points; anything with axes and a curve or bars): transcribe it into a renderable Obsidian-native form instead of just embedding the picture.
+    - **If a formula is visible alongside the curve** (e.g. `f(x) = λe^{-λx}`, `f(x) = (1/√(2πσ²))e^{-(x-μ)²/(2σ²)}`): emit a `$$ … $$` MathJax block with the LaTeX transcription FIRST. Use standard LaTeX (`\lambda`, `\mu`, `\sigma`, `\frac`, `\begin{cases}`, `\mathbf{I}`, `\int_a^b`, etc.). Preserve piecewise definitions, indicator functions, and domains.
+    - **Then emit a Mermaid `xychart-beta` block** that renders the curve itself. Mermaid xychart is sampled (not symbolic), so:
+      - Pick the visible x-range from the image axes (e.g. 0 → 5 for an exponential decay tail).
+      - Sample 10–20 evenly-spaced x-values across that range.
+      - Compute y from the function. Pick concrete parameter values (default `λ = 1`, `μ = 0`, `σ = 1` for stats curves; otherwise read them from the image legend/caption). Note the chosen parameters in a `%% λ = 1` comment so the user can re-tune.
+      - Round y-values to 3 decimals.
+      - Layout:
+        ````
+        ```mermaid
+        xychart-beta
+            title "<function name, e.g. Exponential PDF (λ = 1)>"
+            x-axis "x" [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4]
+            y-axis "f(x)" 0 --> 1.1
+            line [1.000, 0.607, 0.368, 0.223, 0.135, 0.082, 0.050, 0.030, 0.018]
+        ```
+        ````
+      - For a histogram or bar chart, use `bar [...]` instead of `line [...]`.
+      - For a scatter of empirical data points, read the visible coordinates off the gridlines and list them as a line (Mermaid xychart has no native scatter; a line connecting sorted points is the closest approximation — note it with a `%% scatter approximated as line` comment).
+      - If the plot has multiple curves (e.g. exponential at λ = 0.5, 1, 2 on the same axes), emit multiple `line [...]` rows in the same chart.
+    - **Caveats** to call out in the report:
+      - Mermaid xychart is approximate — it's a sampled visualization, not a symbolic plot. The LaTeX block above it is the source of truth.
+      - If the image shows a feature Mermaid xychart can't express (shaded region under the curve, confidence bands, log-scale axis, multiple subplots, annotated points), say so AND still attach the original image via `![[attachments/<filename>]]` as a fallback so the user doesn't lose the visual.
+    - **If the formula is NOT visible** and the plot is purely empirical data (e.g. a chart from a paper, a stock price line): skip the LaTeX block and just emit the Mermaid xychart with read-off data points.
+    - **If the image is too low-resolution to read axis values reliably**, fall back to the plain "Other image" attachment case below and flag it: "couldn't read axis labels confidently — embedded the original".
+
+  - **Other image** (photo, hand-drawing, screenshot of a UI, anything that isn't a diagram, code, or graph): save the image into an `attachments/` folder next to the note (`<note-parent-dir>/attachments/<timestamp>-<short-name>.<ext>`) and append an Obsidian embed: `![[attachments/<filename>]]`. If you can't access the raw image bytes, fall back to a placeholder `![[<filename>]]` link and tell the user they'll need to drop the file in manually.
 
 **c. User shared code or a quoted block** — append it as-is, wrapped in the appropriate fenced code block if the language is obvious.
 

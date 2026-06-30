@@ -50,6 +50,33 @@ if [[ "$LAYOUT" == "tmux" ]] && ! command -v tmux >/dev/null; then
   exit 1
 fi
 
+# --- Rate limit (tmux layout only) ---
+# Read max concurrent from ~/.claude/fleet-limits.json. Count existing tmux
+# sessions whose name starts with "claude-". Refuse if current+requested would
+# exceed the cap. Skipped if layout != tmux (we can only count tmux sessions
+# reliably; windows/tabs are unmanaged).
+LIMITS_FILE="${HOME}/.claude/fleet-limits.json"
+if [[ "$LAYOUT" == "tmux" && -f "$LIMITS_FILE" ]] && command -v jq >/dev/null 2>&1; then
+  MAX=$(jq -r '.maxConcurrent // empty' "$LIMITS_FILE" 2>/dev/null || echo "")
+  if [[ -n "$MAX" && "$MAX" =~ ^[0-9]+$ ]]; then
+    CURRENT=$(tmux ls 2>/dev/null | awk -F: '/^claude-/{c++} END{print c+0}')
+    AVAILABLE=$(( MAX - CURRENT ))
+    if (( AVAILABLE <= 0 )); then
+      echo "error: fleet at capacity (${CURRENT}/${MAX} claude-* tmux sessions running)" >&2
+      echo "       kill some with: tmux kill-session -t <name>" >&2
+      echo "       or raise the cap in: $LIMITS_FILE" >&2
+      exit 1
+    fi
+    if (( N > AVAILABLE )); then
+      echo "error: requested $N exceeds available capacity ($AVAILABLE of $MAX; $CURRENT already running)" >&2
+      echo "       lower <n> to $AVAILABLE, or kill running sessions, or raise the cap in:" >&2
+      echo "       $LIMITS_FILE" >&2
+      exit 1
+    fi
+    echo "fleet capacity: $CURRENT/$MAX in use, spawning $N (will leave $((AVAILABLE - N)) slot(s) free)"
+  fi
+fi
+
 CMD="cd $(printf %q "$DIR") && claude"
 
 if [[ "$LAYOUT" == "tmux" ]]; then
